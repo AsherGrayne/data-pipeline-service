@@ -8,7 +8,8 @@ spring:
     name: data-pipeline-service
   data:
     mongodb:
-      uri: ${MONGODB_URI:mongodb+srv://praticks2003_db_user:cPZqSJF3LPPsHSEv@cluster0.enwyvnr.mongodb.net/?appName=Cluster0}
+      # Set MONGODB_URI in the environment; default is local dev only.
+      uri: ${MONGODB_URI:mongodb://localhost:27017}
       database: Backend_databases
 
 mypolicy:

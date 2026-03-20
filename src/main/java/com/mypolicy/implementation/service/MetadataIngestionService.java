@@ -13,8 +13,11 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -46,6 +49,14 @@ public class MetadataIngestionService {
 
     private static final List<String> POLICY_COLLECTIONS = List.of(
             "life_insurance", "auto_insurance", "health_insurance"
+    );
+
+    /**
+     * Canonical fields whose <em>source</em> column names differ per product line (unlike PAN/Mobile/Email).
+     * Used to detect when the uploaded file matches a different collection than the one selected.
+     */
+    private static final List<String> PRODUCT_SIGNATURE_KEYS = List.of(
+            "policy_id", "premium", "start_date", "policy_end", "sum_assured"
     );
 
     public List<StandardizedRecord> standardizeCollection(String collectionName) {
@@ -103,6 +114,8 @@ public class MetadataIngestionService {
             log.warn("No mapping for collection: {}", collectionName);
             throw new IllegalArgumentException("Unknown collection: " + collectionName);
         }
+
+        assertDeclaredCollectionMatchesFileProductType(collectionName, rows);
 
         String policyIdSourceKey = mapping.get("policy_id");
         String insurerSourceKey = mapping.get("insurer");
@@ -195,6 +208,71 @@ public class MetadataIngestionService {
                             ": " + failedValidation + " of " + totalRows
             );
         }
+    }
+
+    /**
+     * Ensures the CSV/XLSX column shape matches the selected Mongo collection. Each product line uses
+     * different source headers (e.g. life: PolicyNum / SumAssured; auto: PolicyNumber / IDV). If the file
+     * clearly matches another line (higher signature score), ingestion fails fast instead of writing
+     * mis-keyed documents.
+     */
+    private void assertDeclaredCollectionMatchesFileProductType(String declaredCollection,
+                                                                List<Map<String, Object>> rows) {
+        Set<String> headers = rows.get(0).keySet().stream()
+                .map(k -> k != null ? k.trim() : "")
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+
+        Map<String, Integer> scores = new LinkedHashMap<>();
+        for (String coll : POLICY_COLLECTIONS) {
+            Map<String, String> m = mappingConfig.getMappingForCollection(coll);
+            int score = 0;
+            for (String canonical : PRODUCT_SIGNATURE_KEYS) {
+                String sourceCol = m.get(canonical);
+                if (sourceCol != null && headers.contains(sourceCol.trim())) {
+                    score++;
+                }
+            }
+            scores.put(coll, score);
+        }
+
+        int best = scores.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+        if (best == 0) {
+            throw new IllegalArgumentException(
+                    "File headers do not contain recognizable product columns for any line "
+                            + "(expected columns such as PolicyNumber/IDV for auto, PolicyNum/SumAssured for life, etc.). "
+                            + "Check headers against mapping_config.json for " + declaredCollection + "."
+            );
+        }
+
+        List<String> winners = scores.entrySet().stream()
+                .filter(e -> e.getValue() == best)
+                .map(Map.Entry::getKey)
+                .toList();
+
+        if (winners.size() == 1) {
+            String inferred = winners.get(0);
+            if (!inferred.equals(declaredCollection)) {
+                throw new IllegalArgumentException(
+                        "Product type mismatch: this file matches collection \"" + inferred
+                                + "\" but you selected \"" + declaredCollection + "\". "
+                                + "Choose the correct collection or fix the file headers."
+                );
+            }
+            return;
+        }
+
+        // Tie: multiple product lines match the same number of signature columns
+        if (!winners.contains(declaredCollection)) {
+            throw new IllegalArgumentException(
+                    "Product type mismatch: file could match " + winners
+                            + " but you selected \"" + declaredCollection + "\"."
+            );
+        }
+        throw new IllegalArgumentException(
+                "Ambiguous file: headers match multiple product types equally (" + winners
+                        + "). Add or correct columns so only one product line matches."
+        );
     }
 
     private Map<String, Object> coerceNumericFields(Map<String, Object> row, Map<String, String> mapping) {
