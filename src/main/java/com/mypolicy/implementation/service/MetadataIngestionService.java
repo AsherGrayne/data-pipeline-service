@@ -6,6 +6,7 @@ import com.mypolicy.implementation.model.StandardizedRecord;
 import com.mypolicy.implementation.repository.FailedLogRepository;
 import com.mypolicy.implementation.util.DataMassagingUtil;
 import org.bson.Document;
+import org.bson.types.ObjectId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -100,13 +101,12 @@ public class MetadataIngestionService {
      * Ingest parsed CSV rows into MongoDB. Inserts documents into the given collection.
      * Call standardizeAllPolicies() after to get StandardizedRecords for stitching.
      *
-     * @param collectionName Target collection (e.g. auto_insurance, life_insurance, health_insurance)
-     * @param rows Parsed CSV rows as List of Maps (header -> value)
+     * @return ObjectIds (hex strings) of documents inserted in this call; empty if nothing was inserted.
      */
-    public void ingestRecords(String collectionName, List<Map<String, Object>> rows) {
+    public List<String> ingestRecords(String collectionName, List<Map<String, Object>> rows) {
         if (rows == null || rows.isEmpty()) {
             log.warn("No rows to ingest for collection: {}", collectionName);
-            return;
+            return List.of();
         }
 
         Map<String, String> mapping = mappingConfig.getMappingForCollection(collectionName);
@@ -189,7 +189,7 @@ public class MetadataIngestionService {
 
         if (documents.isEmpty()) {
             log.info("No new records to ingest into {} (all rows were duplicates)", collectionName);
-            return;
+            return List.of();
         }
 
         downstreamRetryExecutor.executeVoidWithRetry(
@@ -208,6 +208,45 @@ public class MetadataIngestionService {
                             ": " + failedValidation + " of " + totalRows
             );
         }
+
+        List<String> insertedIds = new ArrayList<>(documents.size());
+        for (Document d : documents) {
+            if (d.getObjectId("_id") == null) {
+                throw new IllegalStateException("Insert did not assign _id for document in " + collectionName);
+            }
+            insertedIds.add(d.getObjectId("_id").toString());
+        }
+        return insertedIds;
+    }
+
+    /**
+     * Standardize only the documents inserted in the current upload (by {@code _id}), for batch-level stats.
+     */
+    public List<StandardizedRecord> standardizeByIds(String collectionName, List<String> objectIds) {
+        if (objectIds == null || objectIds.isEmpty()) {
+            return List.of();
+        }
+        Map<String, String> mapping = mappingConfig.getMappingForCollection(collectionName);
+        if (mapping.isEmpty()) {
+            return List.of();
+        }
+        List<StandardizedRecord> records = new ArrayList<>();
+        for (String idStr : objectIds) {
+            Document doc = downstreamRetryExecutor.executeWithRetry(
+                    () -> mongoTemplate.findById(new ObjectId(idStr), Document.class, collectionName),
+                    "mongo.findById",
+                    "collection=" + collectionName + ", id=" + idStr
+            );
+            if (doc == null) {
+                log.warn("Document not found after insert: {} {}", collectionName, idStr);
+                continue;
+            }
+            String objectId = doc.getObjectId("_id").toString();
+            Map<String, Object> docMap = doc.entrySet().stream()
+                    .collect(Collectors.toMap(Map.Entry::getKey, e -> (Object) e.getValue()));
+            records.add(StandardizedRecord.fromMongoDoc(collectionName, objectId, mapping, docMap));
+        }
+        return records;
     }
 
     /**
