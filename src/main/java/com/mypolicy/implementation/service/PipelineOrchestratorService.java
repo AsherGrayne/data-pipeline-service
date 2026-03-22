@@ -62,12 +62,10 @@ public class PipelineOrchestratorService {
         if (rows.isEmpty()) {
             throw new IllegalArgumentException("Uploaded file has no data rows");
         }
-        List<String> insertedIds = metadataIngestionService.ingestRecords(collectionName, rows);
+        metadataIngestionService.ingestRecords(collectionName, rows);
         List<StandardizedRecord> allPolicies = metadataIngestionService.standardizeAllPolicies().values().stream()
                 .flatMap(List::stream)
                 .toList();
-        stitchingService.stitchPolicies(allPolicies);
-        List<StandardizedRecord> uploadBatch = metadataIngestionService.standardizeByIds(collectionName, insertedIds);
-        return stitchingService.computeStitchingStats(uploadBatch);
+        return stitchingService.stitchPolicies(allPolicies);
     }
 }
